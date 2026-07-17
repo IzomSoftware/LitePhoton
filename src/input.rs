@@ -51,6 +51,9 @@ impl Input for FileInput {
     fn mmap(&self) -> io::Result<Mmap> {
         unsafe { memmap2::Mmap::map(&self.open()?) }
     }
+    fn create_read_buf(&self) ->io::Result<BufReader<Box<dyn Read + Send>>> {
+        Ok(BufReader::with_capacity(64 * 1024, Box::new(self.open().unwrap())))
+    }
     fn clone(&self) -> Box<dyn Input> {
         Box::new(FileInput {
             path: self.path.clone(),
