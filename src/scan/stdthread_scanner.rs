@@ -6,7 +6,7 @@ use crate::{
 };
 
 pub struct StdThreadScanner {
-    method: ConcurrencyMethod,
+    pub method: ConcurrencyMethod,
 }
 impl Scanner for StdThreadScanner {
     fn scan(&self, scan_properties: ScanProperties) -> Option<Vec<String>> {
@@ -26,11 +26,12 @@ impl Scanner for StdThreadScanner {
                 let mmap = input.mmap().unwrap();
                 let mmap = Arc::new(mmap);
                 let mmap_size = mmap.len();
-                let chunk_size = mmap_size / rayon::current_num_threads();
+                let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+                let chunk_size = mmap_size / workers;
                 std::thread::scope({
                     let out = out.clone();
                     move |scope| {
-                        for id in 0..rayon::current_num_threads() {
+                         for id in 0..workers {
                             let out = out.clone();
                             let mmap = Arc::clone(&mmap);
                             let scan_properties = scan_properties.clone();
@@ -85,6 +86,7 @@ impl Scanner for StdThreadScanner {
                                             for results in match_results {
                                                 out.push_or_write(results);
                                             }
+                                            begin = end;
                                         }
                                     }
                                 }

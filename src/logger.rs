@@ -1,4 +1,3 @@
-use env_logger::Target;
 use log::LevelFilter;
 use std::error;
 use std::io::Write;
@@ -10,7 +9,6 @@ pub fn setup_logger(debug: bool) -> Result<(), Box<dyn error::Error>> {
         } else {
             LevelFilter::Error
         })
-        .target(Target::Stdout)
         .format(|formatter, record| {
             writeln!(
                 formatter,

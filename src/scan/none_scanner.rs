@@ -3,6 +3,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use log::error;
+
 use crate::{
     scan::{Out, ScanProperties, Scanner},
     utils::{self, stdout_util::create_stdout_buf_write},
@@ -65,17 +67,17 @@ impl Scanner for NoneScanner {
                         }
                         i += 1;
                     }
-                    if begin == 0 {
-                        continue;
-                    }
-
-                    if begin < line_buf.len() {
+                    
+                    if begin > 0 {
                         line_buf.drain(0..begin);
-                    } else {
-                        line_buf.clear();
+                         i -= begin;
+                        begin = 0;
                     }
                 }
-                Err(_) => break,
+                Err(err) => {
+                    error!("none_scanner.rs: Failed reading input {err}");
+                    break
+                },
             }
         }
 

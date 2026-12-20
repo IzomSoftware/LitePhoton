@@ -23,7 +23,11 @@ impl Scanner for RayonScanner {
                 };
 
                 let mmap = scan_properties.input.mmap().unwrap();
-                let mmap = &mmap[..];
+                let mmap = if mmap.ends_with(b"\n") {
+                    &mmap[..mmap.len() - 1]
+                } else {
+                    &mmap[..]
+               };
 
                 mmap.split(|&b| b == b'\n')
                     .par_bridge()
@@ -115,6 +119,7 @@ impl Scanner for RayonScanner {
                                             for results in match_results {
                                                 out.push_or_write(results);
                                             }
+                                            begin = end;
                                         }
                                     }
                                 }

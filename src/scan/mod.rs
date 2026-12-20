@@ -4,7 +4,7 @@ pub mod stdthread_scanner;
 use crate::{
     input::Input,
     matching::{MatchStrategyIterator, Matcher},
-    scan::{none_scanner::NoneScanner, rayon_scanner::RayonScanner},
+    scan::{none_scanner::NoneScanner, rayon_scanner::RayonScanner, stdthread_scanner::StdThreadScanner},
     utils::stdout_util::BufWriterImpl,
 };
 use std::{
@@ -58,7 +58,8 @@ where
             }
             Out::Writer(writer) => {
                 let mut lock = writer.lock().unwrap();
-                lock.write_all_with_newline(bytes).unwrap();
+                lock.write_all_with_newline(bytes)
+                    .expect("mod.rs: Failed to print output");
             }
         }
     }
@@ -79,6 +80,7 @@ pub struct ScanProperties<'a> {
     pub matcher: Matcher,
     pub suffix: &'a [u8],
     pub get: bool,
+    pub dedup: bool,
 }
 impl<'a> Clone for ScanProperties<'a> {
     fn clone(&self) -> Self {
@@ -88,6 +90,7 @@ impl<'a> Clone for ScanProperties<'a> {
             matcher: self.matcher.clone(),
             suffix: self.suffix,
             get: self.get,
+            dedup: self.dedup,
         }
     }
 }
@@ -123,9 +126,9 @@ impl ScannerBuilder {
                 ConcurrencyProvider::Rayon => Box::new(RayonScanner {
                     method: scan_method.concurrency_method,
                 }),
-                ConcurrencyProvider::StdThread => {
-                    unimplemented!()
-                }
+                ConcurrencyProvider::StdThread => Box::new(StdThreadScanner {
+                    method: scan_method.concurrency_method,
+                }),
             },
             ConcurrencyMethod::Chunk => match scan_method.concurrency_provider {
                 ConcurrencyProvider::Rayon => Box::new(RayonScanner {
