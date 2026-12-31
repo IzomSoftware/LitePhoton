@@ -1,17 +1,25 @@
-use LitePhoton::input::Input;
-use LitePhoton::input::print_input;
+use std::error::Error;
 use std::path::PathBuf;
 
-fn main() {
-    let input = Input::File(PathBuf::from("./test_run/test.txt"));
+use LitePhoton::input::{InputBuilder, InputType};
+use LitePhoton::matching::Matcher;
+use LitePhoton::scan::{
+    ConcurrencyMethod, ConcurrencyProvider, ScanMethod, ScanProperties, ScannerBuilder,
+};
 
-    unsafe {
-        print_input::input(
-            LitePhoton::common::Method::Rayon,
-            input,
-            true,
-            "test".into(),
-        )
-        .expect("Cannot iterate over file");
-    }
+fn main() -> Result<(), Box<dyn Error>> {
+    let input = InputBuilder::new(InputType::File(PathBuf::from("./test_run/test.txt")))?;
+    let scanner =
+        ScannerBuilder::new(ScanMethod::new(ConcurrencyMethod::Split, ConcurrencyProvider::Rayon));
+    let results = scanner.scan(ScanProperties {
+        input,
+        matcher: Matcher::new(b"test", "")?,
+        prefix: b"",
+        suffix: b"",
+        get: true,
+        stable: true,
+        dedup: false,
+    })?;
+    println!("{results:?}");
+    Ok(())
 }

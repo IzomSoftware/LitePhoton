@@ -1,134 +1,72 @@
-use crate::{
-    scan::{ConcurrencyMethod, Out, ScanProperties, Scanner},
-    utils::stdout_util::create_stdout_buf_write,
-};
-use rayon::iter::{ParallelBridge, ParallelIterator};
+use std::io;
 use std::sync::{Arc, Mutex};
+
+use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
+
+use crate::error::ScanError;
+use crate::scan::{
+    ConcurrencyMethod, ParallelPlan, ScanProperties, Scanner, WorkerOut, finalize, plan_parallel,
+    scan_mmap_range, scan_sequential,
+};
+use crate::utils::stdout_util::create_stdout_buf_write;
 
 pub struct RayonScanner {
     pub method: ConcurrencyMethod,
 }
+
 impl Scanner for RayonScanner {
-    fn scan(&self, scan_properties: ScanProperties) -> Option<Vec<String>> {
+    fn scan(&self, scan_properties: ScanProperties) -> Result<Option<Vec<String>>, ScanError> {
         match self.method {
-            ConcurrencyMethod::None => {
-                unimplemented!()
-            }
-            ConcurrencyMethod::Split => {
-                let get = scan_properties.get;
-                let out = if get {
-                    Out::Results(Arc::new(Mutex::new(Vec::new())))
-                } else {
-                    Out::Writer(Arc::new(Mutex::new(create_stdout_buf_write())))
-                };
-
-                let mmap = scan_properties.input.mmap().unwrap();
-                let mmap = if mmap.ends_with(b"\n") {
-                    &mmap[..mmap.len() - 1]
-                } else {
-                    &mmap[..]
-               };
-
-                mmap.split(|&b| b == b'\n')
-                    .par_bridge()
-                    .filter_map(|line| {
-                        Some(
-                            self.match_line(&scan_properties, line)
-                                .into_iter()
-                                .flatten(),
-                        )
-                    })
-                    .for_each(|iter| {
-                        let match_results = iter;
-                        for result in match_results {
-                            out.push_or_write(result);
-                        }
-                    });
-
-                out.get_results()
-            }
-            ConcurrencyMethod::Chunk => {
-                let input = &scan_properties.input;
-                let prefix = scan_properties.prefix;
-                let suffix = scan_properties.suffix;
-                let get = scan_properties.get;
-                let out = if get {
-                    Out::Results(Arc::new(Mutex::new(Vec::new())))
-                } else {
-                    Out::Writer(Arc::new(Mutex::new(create_stdout_buf_write())))
-                };
-                let mmap = input.mmap().unwrap();
-                let mmap = Arc::new(mmap);
-                let mmap_size = mmap.len();
-                let chunk_size = mmap_size / rayon::current_num_threads();
-                rayon::scope({
-                    let out = out.clone();
-                    move |scope| {
-                        for id in 0..rayon::current_num_threads() {
-                            let out = out.clone();
-                            let mmap = Arc::clone(&mmap);
-                            let scan_properties = scan_properties.clone();
-
-                            scope.spawn(move |_| {
-                                let mut begin = id * chunk_size;
-                                let mut end = begin + chunk_size;
-                                let mmap = &mmap[..];
-                                if id > 0 {
-                                    if let Some(b) = memchr::memchr(b'\n', &mmap[begin..]) {
-                                        begin += b + 1;
-                                    } else {
-                                        return;
-                                    }
-                                }
-
-                                if end < mmap_size {
-                                    if let Some(b) = memchr::memchr(b'\n', &mmap[end..]) {
-                                        end += b + 1;
-                                    } else {
-                                        end = mmap_size;
-                                    }
-                                }
-
-                                while begin < end {
-                                    match memchr::memchr(b'\n', &mmap[begin..end]) {
-                                        Some(size) => {
-                                            let end = begin + size;
-                                            let line = [prefix, &mmap[begin..end], suffix].concat();
-                                            let line = line.as_slice();
-
-                                            let match_results = self
-                                                .match_line(&scan_properties, line)
-                                                .into_iter()
-                                                .flatten();
-
-                                            for results in match_results {
-                                                out.push_or_write(results);
-                                            }
-
-                                            begin = end + 1;
-                                        }
-                                        None => {
-                                            let line = [prefix, &mmap[begin..end], suffix].concat();
-                                            let line = line.as_slice();
-
-                                            let match_results = self
-                                                .match_line(&scan_properties, line)
-                                                .into_iter()
-                                                .flatten();
-
-                                            for results in match_results {
-                                                out.push_or_write(results);
-                                            }
-                                            begin = end;
-                                        }
-                                    }
-                                }
-                            });
-                        }
+            // A directly constructed scanner with the sequential method still
+            // behaves like NoneScanner instead of panicking.
+            ConcurrencyMethod::None => scan_sequential(&scan_properties),
+            ConcurrencyMethod::Split | ConcurrencyMethod::Chunk => {
+                let workers = rayon::current_num_threads().max(1);
+                match plan_parallel(&*scan_properties.input, self.method, workers)? {
+                    ParallelPlan::Sequential => scan_sequential(&scan_properties),
+                    ParallelPlan::Mapped { mmap, ranges } => {
+                        self.scan_ranges(&mmap, &scan_properties, &ranges)
                     }
-                });
-                out.get_results()
+                }
             }
+        }
+    }
+}
+
+impl RayonScanner {
+    fn scan_ranges(
+        &self,
+        data: &[u8],
+        scan_properties: &ScanProperties,
+        ranges: &[(usize, usize)],
+    ) -> Result<Option<Vec<String>>, ScanError> {
+        if scan_properties.get || scan_properties.dedup || scan_properties.stable {
+            // Indexed parallel collect keeps range order, which is what
+            // `stable` needs; dedup and the final write happen in `finalize`.
+            let writer =
+                (!scan_properties.get).then(|| Arc::new(Mutex::new(create_stdout_buf_write())));
+            let collected: Vec<Vec<String>> = ranges
+                .par_iter()
+                .enumerate()
+                .map(|(_, &range)| {
+                    let mut out = WorkerOut::collect();
+                    scan_mmap_range(data, scan_properties, range, &mut out)?;
+                    Ok(out.into_results())
+                })
+                .collect::<Result<_, io::Error>>()?;
+            let results = collected.into_iter().flatten().collect();
+            finalize(scan_properties, results, writer.as_deref())
+        } else {
+            let writer = Arc::new(Mutex::new(create_stdout_buf_write()));
+            ranges
+                .par_iter()
+                .try_for_each(|&range| {
+                    let mut out = WorkerOut::stream(Arc::clone(&writer));
+                    scan_mmap_range(data, scan_properties, range, &mut out)?;
+                    out.finish()
+                })
+                .map_err(ScanError::from)?;
+            Ok(None)
         }
     }
 }

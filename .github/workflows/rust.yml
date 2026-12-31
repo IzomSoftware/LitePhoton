@@ -1,18 +1,47 @@
-name: Rust
+name: Rust CI
 
 on:
   push:
     branches:
       - main
       - master
+  pull_request:
 
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
-  release:
-    name: Create Release
+  verify:
+    name: Verify (fmt, clippy, test)
     runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: rustup toolchain install stable --component rustfmt --component clippy
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --all-targets
+
+  version:
+    name: Next Release Number
+    needs: verify
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.versioning.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -28,61 +57,48 @@ jobs:
       - name: Next Release Number
         run: echo ${{ steps.versioning.outputs.version }}
 
-      - name: Create Release
-        id: create_release
-        uses: actions/create-release@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tag_name: ${{ steps.versioning.outputs.version }}
-          release_name: Release ${{ steps.versioning.outputs.version }}
-          body: |
-            Automatically created release by GitHub Actions
-          draft: false
-          prerelease: false
-
-    outputs:
-      upload_url: ${{ steps.create_release.outputs.upload_url }}
-      version: ${{ steps.versioning.outputs.version }}
-
-  build:
-    name: Build and Upload
-    needs: release
-    runs-on: ubuntu-latest
+  release:
+    name: Build and Release (${{ matrix.os }})
+    needs: [verify, version]
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset: LitePhoton-x86_64-unknown-linux-gnu
+          - os: windows-latest
+            asset: LitePhoton-x86_64-pc-windows-msvc
+          - os: macos-latest
+            asset: LitePhoton-aarch64-apple-darwin
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install toolchain
+        run: rustup toolchain install stable
+
       - name: Build
         run: cargo build --release
 
-      - name: Run tests
-        run: cargo test --verbose
-
-      - name: List target directory
-        run: ls -al target/release
-
-      - name: Check for binary
+      - name: Stage binary
+        shell: bash
         run: |
-          if [ -f "target/release/LitePhoton" ]; then
-            echo "binary found."
-            echo "JAR_FILE_PATH=target/release/LitePhoton" >> $GITHUB_ENV
-            echo "JAR_FILE_NAME=LitePhoton" >> $GITHUB_ENV
+          if [ -f target/release/LitePhoton.exe ]; then
+            cp target/release/LitePhoton.exe "${{ matrix.asset }}.exe"
           else
-            echo "LitePhoton not found!"
-            exit 1
+            cp target/release/LitePhoton "${{ matrix.asset }}"
           fi
 
-      - name: Upload binary
-        uses: actions/upload-release-asset@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create or update release
+        uses: softprops/action-gh-release@v2
         with:
-          upload_url: ${{ needs.release.outputs.upload_url }}
-          asset_path: ${{ env.JAR_FILE_PATH }}
-          asset_name: ${{ env.JAR_FILE_NAME }}
-          asset_content_type: application/octet-stream
-
-permissions:
-  contents: write
-  packages: write
+          tag_name: ${{ needs.version.outputs.version }}
+          name: Release ${{ needs.version.outputs.version }}
+          body: Automatically created release by GitHub Actions
+          draft: false
+          prerelease: false
+          files: ${{ matrix.asset }}*
