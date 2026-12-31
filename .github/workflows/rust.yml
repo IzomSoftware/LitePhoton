@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install toolchain
         run: rustup toolchain install stable --component rustfmt --component clippy
@@ -41,7 +41,7 @@ jobs:
       version: ${{ steps.versioning.outputs.version }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Auto Increment Semver Action
         uses: MCKanpolat/auto-semver-action@v1
@@ -73,7 +73,7 @@ jobs:
             asset: LitePhoton-aarch64-apple-darwin
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install toolchain
         run: rustup toolchain install stable
@@ -91,7 +91,7 @@ jobs:
           fi
 
       - name: Create or update release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.version.outputs.version }}
           name: Release ${{ needs.version.outputs.version }}
