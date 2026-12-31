@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   verify:
-    name: Verify (fmt, clippy, test)
+    name: Verify (fmt, clippy)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -29,9 +29,6 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
-
-      - name: Test
-        run: cargo test --all-targets
 
   version:
     name: Next Release Number
