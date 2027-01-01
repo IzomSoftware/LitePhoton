@@ -494,3 +494,209 @@ $ cd example && cargo check && cargo run
 ```
 
 Manual smoke tests (release binary): `/proc/version` scanned correctly via both parallel and sequential paths; 55 MB file scanned identically by `split` (rayon) and `chunk` (stdthread) in ~50 ms; 17 MB single-line file handled via mmap path (the 16 MiB cap is enforced on the streaming path only, by design); piped stdin dedup preserved order.
+
+---
+
+# Optimization Update — Hardware-Accelerated Dedup, L2 Batching, madvise
+
+Three low-level optimizations across the dedup pipeline, the worker output batching, and the memory-mapping layer. Verification: `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo build --release` clean; `cargo check` passes for `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, and `aarch64-apple-darwin`.
+
+Measured effect (release binary, 19.2 MB / 600k-line file with ~5k unique values, `--dedup`): **99 ms → 20 ms (~5x faster)** versus the previous build; plain keyword streaming is unchanged (12 ms both builds).
+
+## [OPT-1] Hardware-accelerated zero-string deduplication (`gxhash` + u64 identity set)
+
+`gxhash` 3.5 (AES-NI on x86_64, ARM crypto extensions on aarch64) replaces SipHash-on-`String` in the dedup pipeline. Deduplication now runs on the raw decorated line bytes through a `HashSet<u64, BuildHasherDefault<IdentityHasher>>` identity set, so a duplicate line is dropped **before any heap allocation** — collect mode no longer allocates a `String` (or even a byte `Vec`) for it.
+
+Because `gxhash` is AES-round based, the crate requires `aes` target features; `.cargo/config.toml` enables them per-arch for every cargo invocation (including CI and `example/`, which inherits the root config through parent-directory discovery).
+
+```diff
+  // Cargo.toml
++ gxhash = "3"
+```
+
+```diff
++ // .cargo/config.toml
++ [target.'cfg(target_arch = "x86_64")']
++ rustflags = ["-C", "target-feature=+aes,+sse2"]
++
++ [target.'cfg(target_arch = "aarch64")']
++ rustflags = ["-C", "target-feature=+aes,+neon"]
+```
+
+```diff
+  // src/scan/mod.rs
+- use std::collections::HashSet;
++ use std::collections::HashSet;
++ use std::hash::{BuildHasherDefault, Hasher};
+```
+
+```diff
++ #[derive(Default)]
++ pub(crate) struct IdentityHasher(u64);
++
++ impl Hasher for IdentityHasher {
++     fn write(&mut self, _bytes: &[u8]) {}
++     fn write_u64(&mut self, value: u64) {
++         self.0 = value;
++     }
++     fn finish(&self) -> u64 {
++         self.0
++     }
++ }
++
++ type SeenSet = HashSet<u64, BuildHasherDefault<IdentityHasher>>;
+```
+
+The identity `BuildHasher` stores the `gxhash64` value directly (`write_u64` passthrough), avoiding a second hash of the hash.
+
+Emission-time dedup in the worker sink — the hash check runs on the reused scratch buffer before any per-line allocation:
+
+```diff
+  // src/scan/mod.rs — WorkerOut::push, Collect arm
+- results.push(String::from_utf8_lossy(scratch).into_owned());
++ if seen
++     .as_mut()
++     .is_some_and(|seen| !seen.insert(gxhash::gxhash64(scratch, 0)))
++ {
++     return Ok(());
++ }
++ lines.push(scratch.clone());
+```
+
+Stream mode dedups on contiguous byte slices too (used by the sequential scanner, so `--dedup` on stdin/small files streams uniques directly instead of buffering everything):
+
+```diff
+  // src/scan/mod.rs — WorkerOut::push, Stream arm
++ Some(seen) => {
++     scratch.clear();
++     scratch.extend_from_slice(prefix);
++     scratch.extend_from_slice(line);
++     scratch.extend_from_slice(suffix);
++     if !seen.insert(gxhash::gxhash64(scratch, 0)) {
++         return Ok(());
++     }
++     scratch
++ }
+```
+
+Collect mode now stores raw byte lines (`RangeLines = Vec<Vec<u8>>`) and the final `String` conversion happens once in `finalize` only for lines that survive the cross-worker dedup pass:
+
+```diff
+- pub(crate) fn dedup_lines(lines: Vec<String>, stable: bool) -> Vec<String>
++ fn filter_seen(lines: RangeLines) -> RangeLines {
++     let mut seen = SeenSet::with_capacity_and_hasher(lines.len(), BuildHasherDefault::default());
++     lines
++         .into_iter()
++         .filter(|line| seen.insert(gxhash::gxhash64(line, 0)))
++         .collect()
++ }
+```
+
+```diff
+  // src/scan/mod.rs — finalize()
+- let results = if scan_properties.dedup {
+-     dedup_lines(results, scan_properties.stable)
+- } else { results };
+- if scan_properties.get { return Ok(Some(results)); }
++ let lines = if scan_properties.dedup { filter_seen(lines) } else { lines };
++ if scan_properties.get {
++     return Ok(Some(lines.into_iter()
++         .map(|line| String::from_utf8_lossy(&line).into_owned()).collect()));
++ }
+```
+
+Semantics preserved (C2):
+- `--stable --dedup`: per-worker/range identity sets remove intra-range duplicates at emission (before allocation); the ordered merge then runs `filter_seen`, which keeps the **first occurrence in deterministic input order**. Proof of equivalence: a line's first occurrence in merged order survives both stages; every later copy was already dropped or is removed by the filter.
+- `--dedup` (fast, unordered): same filter; order was already unspecified before (randomized `HashSet` iteration), now it is deterministic.
+
+Trade-off documented: deduplication is now on 64-bit hashes, so two distinct lines with an identical `gxhash64` value would collapse — the probability is ~n^2/2^65 per run, the standard cost of a u64 identity set. All outputs are byte-identical to the previous build on comparison runs (stable dedup diff-clean; unordered dedup set-equal).
+
+## [OPT-2] L2-cache-aligned worker output batching (256 KiB)
+
+`WRITE_BATCH` grows from 64 KiB to 262_144 bytes, pre-allocated once per worker; the flush decision now happens **before** a line is appended, so a batch never overruns the buffer mid-line, and `flush_batch` clears without deallocating capacity. Decoration uses direct slice copies (`extend_from_slice` + `push(b'\n')`) — no intermediate line `String`/`Vec`.
+
+```diff
+- /// Streamed matches are written to stdout in batches of at least this size to
+- /// keep the output lock out of the per-line path.
+- const WRITE_BATCH: usize = 64 * 1024;
++ /// Streamed matches are written to stdout in 256 KiB batches sized to stay
++ /// resident in core-private L2 cache, keeping the output lock and the kernel
++ /// write path out of the per-line cost.
++ const WRITE_BATCH: usize = 262_144;
+```
+
+```diff
++ fn append_line(
++     batch: &mut Vec<u8>,
++     writer: &Mutex<BufWriter<Stdout>>,
++     pieces: &[&[u8]],
++ ) -> io::Result<()> {
++     let total = pieces.iter().map(|piece| piece.len()).sum::<usize>() + 1;
++     if batch.len() + total > WRITE_BATCH {
++         flush_batch(batch, writer)?;
++     }
++     for piece in pieces {
++         batch.extend_from_slice(piece);
++     }
++     batch.push(b'\n');
++     Ok(())
++ }
+```
+
+```diff
+- WorkerOut::Stream { writer, batch } => {
+-     batch.extend_from_slice(prefix);
+-     batch.extend_from_slice(line);
+-     batch.extend_from_slice(suffix);
+-     batch.push(b'\n');
+-     if batch.len() >= WRITE_BATCH {
+-         flush_batch(batch, writer)?;
+-     }
+-     Ok(())
+- }
++ WorkerOut::Stream { writer, batch, scratch, seen } => {
++     ...
++     None => {
++         append_line(batch, writer, &[prefix, line, suffix])?;
++         return Ok(());
++     }
++     ...
++     append_line(batch, writer, &[decorated])?;
++     Ok(())
++ }
+```
+
+## [OPT-3] Kernel memory-mapping hints (madvise sequential + transparent huge pages)
+
+Applied immediately after mapping in `FileInput::mmap`; both are best-effort (`let _ = ...`) so virtual filesystems or unsupported mounts can never fail the scan. `Advice::Sequential` maximizes kernel read-ahead for the line-scan access pattern; `Advice::HugePage` (MADV_HUGEPAGE) hints 2 MiB Transparent Huge Pages on Linux to reduce TLB misses. `memmap2::Advice`/`Mmap::advise` are `#[cfg(unix)]`-gated upstream, so the sequential hint is unix-scoped and the hugepage hint linux-scoped; Windows/macOS compile cleanly (verified via `cargo check --target x86_64-pc-windows-msvc` and `--target aarch64-apple-darwin`).
+
+```diff
+  // src/input.rs — FileInput::mmap (SAFETY comment unchanged)
+- unsafe { Mmap::map(&self.file) }
++ let mmap = unsafe { Mmap::map(&self.file)? };
++ #[cfg(unix)]
++ let _ = mmap.advise(memmap2::Advice::Sequential);
++ #[cfg(target_os = "linux")]
++ let _ = mmap.advise(memmap2::Advice::HugePage);
++ Ok(mmap)
+```
+
+## Verification transcript (this update)
+
+```
+$ cargo fmt --all --check                     → clean
+$ cargo clippy --all-targets -- -D warnings   → 0 warnings
+$ cargo build --release                       → ok
+$ cargo check --target x86_64-pc-windows-msvc → ok
+$ cargo check --target aarch64-apple-darwin   → ok
+
+Behavioral comparison vs previous release binary:
+  --dedup (stable)            → byte-identical output (diff clean)
+  --dedup --stable=false      → set-identical output
+  -k / CRLF regex / prefix+suffix / stdin → identical
+  split|chunk x rayon|stdthread matrix (2.3 MB mixed-shape file) → all md5-identical
+  stable dedup matrix vs sequential dedup → all md5-identical
+
+Timing (19.2 MB, 600k lines, ~5k unique, --dedup): baseline 99 ms → optimized 20 ms (~5x)
+Timing (19.2 MB keyword streaming): 12 ms → 12 ms (no regression)
+```

@@ -494,3 +494,207 @@ $ cd example && cargo check && cargo run
 ```
 
 تست‌های دودی دستی (باینری release): اسکن صحیح `/proc/version` از هر دو مسیر موازی و ترتیبی؛ اسکن یکسان فایل ۵۵ مگابایتی توسط `split` (rayon) و `chunk` (stdthread) در حدود ۵۰ میلی‌ثانیه؛ مدیریت صحیح فایل تک‌خطی ۱۷ مگابایتی از مسیر mmap (محدودیت ۱۶ مگابایتی فقط بر مسیر streaming اعمال می‌شود که طراحی عمدی است)؛ و حفظ ترتیب در حذف تکراریِ stdin لوله‌شده.
+
+---
+
+# به‌روزرسانی بهینه‌سازی — حذف تکراری شتاب‌یافته‌ی سخت‌افزاری، دسته‌بندی L2 و madvise
+
+سه بهینه‌سازی سطح پایین در خط لوله‌ی حذف تکراری، دسته‌بندی خروجی workerها و لایه‌ی نگاشت حافظه. راستی‌آزمایی: `cargo fmt --all --check`، `cargo clippy --all-targets -- -D warnings` و `cargo build --release` همه بدون خطا؛ `cargo check` برای سه هدف `x86_64-unknown-linux-gnu`، `x86_64-pc-windows-msvc` و `aarch64-apple-darwin` موفق است.
+
+اثر اندازه‌گیری‌شده (باینری release، فایل ۱۹٫۲ مگابایتی با ۶۰۰ هزار خط و حدود ۵ هزار مقدار یکتا، با `--dedup`): **۹۹ میلی‌ثانیه → ۲۰ میلی‌ثانیه (تقریباً ۵ برابر سریع‌تر)** نسبت به بیلد قبلی؛ اسکن streaming با کلمه‌کلیدی بدون تغییر است (۱۲ میلی‌ثانیه در هر دو).
+
+## [OPT-1] حذف تکراریِ صفر-رشته‌ایِ شتاب‌یافته با سخت‌افزار (`gxhash` + مجموعه‌ی هویتی u64)
+
+کتابخانه‌ی `gxhash` نسخه‌ی ۳٫۵ (AES-NI روی x86_64 و افزونه‌های رمزنگاری ARM روی aarch64) جایگزین SipHash-روی-`String` در خط لوله‌ی حذف تکراری شد. حذف تکراری اکنون روی **بایت‌های خامِ خط تزئین‌شده** از طریق مجموعه‌ی هویتی `HashSet<u64, BuildHasherDefault<IdentityHasher>>` انجام می‌شود؛ بنابراین یک خط تکراری **قبل از هر تخصیص heap** کنار گذاشته می‌شود — در حالت collect دیگر هیچ `String` (و حتی هیچ `Vec` بایتی) برای خط تکراری تخصیص داده نمی‌شود.
+
+از آنجا که الگوریتم gxhash بر پایه‌ی راندهای AES است، این crate ویژگی‌های هدف `aes` را الزامی می‌کند؛ فایل `.cargo/config.toml` این ویژگی‌ها را برای هر معماری و برای همه‌ی فراخوانی‌های cargo فعال می‌کند (از جمله CI و `example/` که از طریق پیمایش پوشه‌های والد، پیکربندی ریشه را به ارث می‌برد).
+
+```diff
+  // Cargo.toml
++ gxhash = "3"
+```
+
+```diff
++ // .cargo/config.toml
++ [target.'cfg(target_arch = "x86_64")']
++ rustflags = ["-C", "target-feature=+aes,+sse2"]
++
++ [target.'cfg(target_arch = "aarch64")']
++ rustflags = ["-C", "target-feature=+aes,+neon"]
+```
+
+```diff
+  // src/scan/mod.rs
++ use std::hash::{BuildHasherDefault, Hasher};
+```
+
+```diff
++ #[derive(Default)]
++ pub(crate) struct IdentityHasher(u64);
++
++ impl Hasher for IdentityHasher {
++     fn write(&mut self, _bytes: &[u8]) {}
++     fn write_u64(&mut self, value: u64) {
++         self.0 = value;
++     }
++     fn finish(&self) -> u64 {
++         self.0
++     }
++ }
++
++ type SeenSet = HashSet<u64, BuildHasherDefault<IdentityHasher>>;
+```
+
+`BuildHasher` هویتی مقدار `gxhash64` را مستقیم ذخیره می‌کند (عبور مستقیم در `write_u64`) و از هش دوباره‌ی هش جلوگیری می‌کند.
+
+حذف تکراری در زمان انتشار در sink خروجی worker — بررسی هش روی بافر scratch قابل‌استفاده‌مجدد، **قبل از هر تخصیص به‌ازای هر خط**:
+
+```diff
+  // src/scan/mod.rs — WorkerOut::push، شاخه‌ی Collect
+- results.push(String::from_utf8_lossy(scratch).into_owned());
++ if seen
++     .as_mut()
++     .is_some_and(|seen| !seen.insert(gxhash::gxhash64(scratch, 0)))
++ {
++     return Ok(());
++ }
++ lines.push(scratch.clone());
+```
+
+حالت stream هم روی اسلایس‌های بایتی پیوسته حذف تکراری می‌کند (توسط اسکنر ترتیبی استفاده می‌شود؛ بنابراین `--dedup` روی stdin/فایل‌های کوچک خطوط یکتا را مستقیم و بدون بافرکردن همه‌چیز می‌نویسد):
+
+```diff
+  // src/scan/mod.rs — WorkerOut::push، شاخه‌ی Stream
++ Some(seen) => {
++     scratch.clear();
++     scratch.extend_from_slice(prefix);
++     scratch.extend_from_slice(line);
++     scratch.extend_from_slice(suffix);
++     if !seen.insert(gxhash::gxhash64(scratch, 0)) {
++         return Ok(());
++     }
++     scratch
++ }
+```
+
+حالت collect اکنون خطوط را به‌صورت بایت خام نگه می‌دارد (`RangeLines = Vec<Vec<u8>>`) و تبدیل نهایی به `String` فقط یک‌بار در `finalize` و فقط برای خطوطی انجام می‌شود که از گذر حذف تکراریِ بین-worker جانبه در بدر بروند:
+
+```diff
+- pub(crate) fn dedup_lines(lines: Vec<String>, stable: bool) -> Vec<String>
++ fn filter_seen(lines: RangeLines) -> RangeLines {
++     let mut seen = SeenSet::with_capacity_and_hasher(lines.len(), BuildHasherDefault::default());
++     lines
++         .into_iter()
++         .filter(|line| seen.insert(gxhash::gxhash64(line, 0)))
++         .collect()
++ }
+```
+
+```diff
+  // src/scan/mod.rs — finalize()
+- let results = if scan_properties.dedup {
+-     dedup_lines(results, scan_properties.stable)
+- } else { results };
+- if scan_properties.get { return Ok(Some(results)); }
++ let lines = if scan_properties.dedup { filter_seen(lines) } else { lines };
++ if scan_properties.get {
++     return Ok(Some(lines.into_iter()
++         .map(|line| String::from_utf8_lossy(&line).into_owned()).collect()));
++ }
+```
+
+حفظ دقت معنایی (C2):
+- `--stable --dedup`: مجموعه‌های هویتیِ به‌ازای هر worker/بازه، تکراری‌های درون-بازه‌ای را در زمان انتشار حذف می‌کنند (قبل از تخصیص)؛ سپس ادغام مرتب‌شده تابع `filter_seen` را اجرا می‌کند که **اولین وقوع را به ترتیب قطعی ورودی** نگه می‌دارد. اثبات هم‌ارزی: اولین وقوع هر خط در ترتیب ادغام‌شده از هر دو مرحله جانبه در بدر می‌شود و هر کپی بعدی یا پیش‌تر حذف شده یا توسط فیلتر حذف می‌شود.
+- `--dedup` (سریع، بی‌ترتیب): همان فیلتر؛ ترتیب قبلاً هم مشخص نبود (پیمایش تصادفی `HashSet`)، اکنون قطعی است.
+
+مصالحه‌ی مستندشده: حذف تکراری اکنون روی هش‌های ۶۴ بیتی است؛ دو خط متمایز با مقدار `gxhash64` برابر به‌اشتباه ادغام می‌شوند — احتمالش حدود n²/2^65 در هر اجراست که هزینه‌ی استاندارد مجموعه‌ی هویتی u64 است. همه‌ی خروجی‌ها در مقایسه با بیلد قبلی بایت‌به‌بایت یکسان بودند (حذف تکراری stable بدون تفاوت؛ حذف تکراری بی‌ترتیب از نظر مجموعه برابر).
+
+## [OPT-2] دسته‌بندی خروجی worker هم‌تراز با کش L2 (بافر ۲۵۶ کیلوبایتی)
+
+`WRITE_BATCH` از ۶۴ کیلوبایت به ۲۶۲_۱۴۴ بایت افزایش یافت و یک‌بار به‌ازای هر worker از پیش تخصیص داده می‌شود؛ تصمیم flush اکنون **قبل از** افزودن هر خط گرفته می‌شود تا دسته هرگز وسط یک خط از ظرفیت عبور نکند و `flush_batch` با `clear()` ظرفیت را آزاد نمی‌کند. تزئین خطوط با کپی مستقیم اسلایس‌ها (`extend_from_slice` + `push(b'\n')`) انجام می‌شود — بدون `String`/`Vec` میانی برای خط.
+
+```diff
+- /// Streamed matches are written to stdout in batches of at least this size to
+- /// keep the output lock out of the per-line path.
+- const WRITE_BATCH: usize = 64 * 1024;
++ /// Streamed matches are written to stdout in 256 KiB batches sized to stay
++ /// resident in core-private L2 cache, keeping the output lock and the kernel
++ /// write path out of the per-line cost.
++ const WRITE_BATCH: usize = 262_144;
+```
+
+```diff
++ fn append_line(
++     batch: &mut Vec<u8>,
++     writer: &Mutex<BufWriter<Stdout>>,
++     pieces: &[&[u8]],
++ ) -> io::Result<()> {
++     let total = pieces.iter().map(|piece| piece.len()).sum::<usize>() + 1;
++     if batch.len() + total > WRITE_BATCH {
++         flush_batch(batch, writer)?;
++     }
++     for piece in pieces {
++         batch.extend_from_slice(piece);
++     }
++     batch.push(b'\n');
++     Ok(())
++ }
+```
+
+```diff
+- WorkerOut::Stream { writer, batch } => {
+-     batch.extend_from_slice(prefix);
+-     batch.extend_from_slice(line);
+-     batch.extend_from_slice(suffix);
+-     batch.push(b'\n');
+-     if batch.len() >= WRITE_BATCH {
+-         flush_batch(batch, writer)?;
+-     }
+-     Ok(())
+- }
++ WorkerOut::Stream { writer, batch, scratch, seen } => {
++     ...
++     None => {
++         append_line(batch, writer, &[prefix, line, suffix])?;
++         return Ok(());
++     }
++     ...
++     append_line(batch, writer, &[decorated])?;
++     Ok(())
++ }
+```
+
+## [OPT-3] راهنماهای نگاشت حافظه‌ی هسته (madvise ترتیبی + صفحات حجیم شفاف)
+
+هر دو راهنما بلافاصله پس از نگاشت در `FileInput::mmap` اعمال می‌شوند و هر دو «تلاش معقول» هستند (`let _ = ...`) تا سیستم‌فایل‌های مجازی یا مونت‌های بدون پشتیبانی هرگز اسکن را شکست ندهند. `Advice::Sequential` خواندن پیش‌دسته‌ی هسته را برای الگوی دسترسی خط‌به‌خط حداکثر می‌کند و `Advice::HugePage` (MADV_HUGEPAGE) روی لینوکس صفحات حجیم شفاف ۲ مگابایتی را برای کاهش TLB miss پیشنهاد می‌دهد. چون `memmap2::Advice` و `Mmap::advise` در کتابخانه با `#[cfg(unix)]` گیت شده‌اند، راهنمای ترتیبی در گیت unix و راهنمای hugepage در گیت لینوکس قرار گرفت؛ ویندوز و macOS بدون خطا کامپایل می‌شوند (با `cargo check --target x86_64-pc-windows-msvc` و `--target aarch64-apple-darwin` راستی‌آزمایی شد).
+
+```diff
+  // src/input.rs — FileInput::mmap (کامنت SAFETY بدون تغییر)
+- unsafe { Mmap::map(&self.file) }
++ let mmap = unsafe { Mmap::map(&self.file)? };
++ #[cfg(unix)]
++ let _ = mmap.advise(memmap2::Advice::Sequential);
++ #[cfg(target_os = "linux")]
++ let _ = mmap.advise(memmap2::Advice::HugePage);
++ Ok(mmap)
+```
+
+## گزارش راستی‌آزمایی (این به‌روزرسانی)
+
+```
+$ cargo fmt --all --check                     → بدون ایراد
+$ cargo clippy --all-targets -- -D warnings   → صفر هشدار
+$ cargo build --release                       → موفق
+$ cargo check --target x86_64-pc-windows-msvc → موفق
+$ cargo check --target aarch64-apple-darwin   → موفق
+
+مقایسه‌ی رفتاری با باینری release قبلی:
+  --dedup (stable)            → خروجی بایت‌به‌بایت یکسان (diff بدون تفاوت)
+  --dedup --stable=false      → خروجی برابر از نظر مجموعه
+  -k / regex با CRLF / prefix+suffix / stdin → یکسان
+  ماتریس split|chunk × rayon|stdthread (فایل ۲٫۳ مگابایتی با اشکال متنوع) → همه‌ی md5 یکسان
+  ماتریس حذف تکراری stable در برابر ترتیبی → همه‌ی md5 یکسان
+
+زمان‌سنجی (۱۹٫۲ مگابایت، ۶۰۰ هزار خط، حدود ۵ هزار مقدار یکتا، --dedup): پایه ۹۹ ms → بهینه ۲۰ ms (تقریباً ۵ برابر)
+زمان‌سنجی (اسکن streaming با کلمه‌کلیدی، ۱۹٫۲ مگابایت): ۱۲ ms → ۱۲ ms (بدون پس‌رفت)
+```

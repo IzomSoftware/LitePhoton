@@ -4,8 +4,8 @@ use std::thread;
 
 use crate::error::ScanError;
 use crate::scan::{
-    ConcurrencyMethod, ParallelPlan, ScanErrorSlot, ScanProperties, Scanner, WorkerOut, finalize,
-    plan_parallel, scan_mmap_range, scan_sequential,
+    ConcurrencyMethod, ParallelPlan, RangeLines, ScanErrorSlot, ScanProperties, Scanner, WorkerOut,
+    finalize, plan_parallel, scan_mmap_range, scan_sequential,
 };
 use crate::utils::stdout_util::create_stdout_buf_write;
 
@@ -53,7 +53,7 @@ impl StdThreadScanner {
         if scan_properties.get || scan_properties.dedup || scan_properties.stable {
             let writer =
                 (!scan_properties.get).then(|| Arc::new(Mutex::new(create_stdout_buf_write())));
-            let slots: Arc<Mutex<Vec<Option<Vec<String>>>>> =
+            let slots: Arc<Mutex<Vec<Option<RangeLines>>>> =
                 Arc::new(Mutex::new((0..ranges.len()).map(|_| None).collect()));
             let errors = ScanErrorSlot::default();
             thread::scope(|scope| {
@@ -61,24 +61,24 @@ impl StdThreadScanner {
                 for (id, &range) in ranges.iter().enumerate() {
                     let slots = Arc::clone(&slots);
                     scope.spawn(move || {
-                        let mut out = WorkerOut::collect();
+                        let mut out = WorkerOut::collect(scan_properties.dedup);
                         if let Err(err) = scan_mmap_range(data, scan_properties, range, &mut out) {
                             errors.store(err);
                             return;
                         }
                         slots.lock().unwrap_or_else(PoisonError::into_inner)[id] =
-                            Some(out.into_results());
+                            Some(out.into_lines());
                     });
                 }
             });
             errors.check()?;
             let mut slots = slots.lock().unwrap_or_else(PoisonError::into_inner);
-            let results = std::mem::take(&mut *slots)
+            let lines = std::mem::take(&mut *slots)
                 .into_iter()
                 .flatten()
                 .flatten()
                 .collect();
-            finalize(scan_properties, results, writer.as_deref())
+            finalize(scan_properties, lines, writer.as_deref())
         } else {
             let writer = Arc::new(Mutex::new(create_stdout_buf_write()));
             let errors = ScanErrorSlot::default();
@@ -87,7 +87,7 @@ impl StdThreadScanner {
                 for &range in ranges {
                     let writer = Arc::clone(&writer);
                     scope.spawn(move || {
-                        let mut out = WorkerOut::stream(Arc::clone(&writer));
+                        let mut out = WorkerOut::stream(Arc::clone(&writer), false);
                         if let Err(err) = scan_mmap_range(data, scan_properties, range, &mut out) {
                             errors.store(err);
                         }
@@ -116,7 +116,7 @@ impl StdThreadScanner {
         if scan_properties.get || scan_properties.dedup || scan_properties.stable {
             let writer =
                 (!scan_properties.get).then(|| Arc::new(Mutex::new(create_stdout_buf_write())));
-            let collected: Mutex<Vec<(usize, Vec<String>)>> = Mutex::new(Vec::new());
+            let collected: Mutex<Vec<(usize, RangeLines)>> = Mutex::new(Vec::new());
             let errors = ScanErrorSlot::default();
             thread::scope(|scope| {
                 let next = &next;
@@ -124,20 +124,20 @@ impl StdThreadScanner {
                 let collected = &collected;
                 for _ in 0..workers {
                     scope.spawn(|| {
-                        let mut local: Vec<(usize, Vec<String>)> = Vec::new();
+                        let mut local: Vec<(usize, RangeLines)> = Vec::new();
                         loop {
                             let index = next.fetch_add(1, Ordering::Relaxed);
                             if index >= ranges.len() {
                                 break;
                             }
-                            let mut out = WorkerOut::collect();
+                            let mut out = WorkerOut::collect(scan_properties.dedup);
                             if let Err(err) =
                                 scan_mmap_range(data, scan_properties, ranges[index], &mut out)
                             {
                                 errors.store(err);
                                 return;
                             }
-                            local.push((index, out.into_results()));
+                            local.push((index, out.into_lines()));
                         }
                         if !local.is_empty() {
                             collected
@@ -149,15 +149,15 @@ impl StdThreadScanner {
                 }
             });
             errors.check()?;
-            let mut merged: Vec<Vec<String>> = (0..ranges.len()).map(|_| Vec::new()).collect();
-            for (index, results) in collected
+            let mut merged: Vec<RangeLines> = (0..ranges.len()).map(|_| Vec::new()).collect();
+            for (index, lines) in collected
                 .into_inner()
                 .unwrap_or_else(PoisonError::into_inner)
             {
-                merged[index] = results;
+                merged[index] = lines;
             }
-            let results = merged.into_iter().flatten().collect();
-            finalize(scan_properties, results, writer.as_deref())
+            let lines = merged.into_iter().flatten().collect();
+            finalize(scan_properties, lines, writer.as_deref())
         } else {
             let writer = Arc::new(Mutex::new(create_stdout_buf_write()));
             let errors = ScanErrorSlot::default();
@@ -167,7 +167,7 @@ impl StdThreadScanner {
                 for _ in 0..workers {
                     let writer = Arc::clone(&writer);
                     scope.spawn(move || {
-                        let mut out = WorkerOut::stream(Arc::clone(&writer));
+                        let mut out = WorkerOut::stream(Arc::clone(&writer), false);
                         loop {
                             let index = next.fetch_add(1, Ordering::Relaxed);
                             if index >= ranges.len() {

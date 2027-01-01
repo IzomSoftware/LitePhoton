@@ -81,7 +81,12 @@ impl Input for FileInput {
         // The mapping is only invalidated by an external truncation, which is
         // inherent to mmap; zero-length and special files fail here and
         // callers fall back to buffered reading.
-        unsafe { Mmap::map(&self.file) }
+        let mmap = unsafe { Mmap::map(&self.file)? };
+        #[cfg(unix)]
+        let _ = mmap.advise(memmap2::Advice::Sequential);
+        #[cfg(target_os = "linux")]
+        let _ = mmap.advise(memmap2::Advice::HugePage);
+        Ok(mmap)
     }
 
     fn size(&self) -> io::Result<Option<u64>> {

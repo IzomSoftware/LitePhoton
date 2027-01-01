@@ -5,8 +5,8 @@ use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIter
 
 use crate::error::ScanError;
 use crate::scan::{
-    ConcurrencyMethod, ParallelPlan, ScanProperties, Scanner, WorkerOut, finalize, plan_parallel,
-    scan_mmap_range, scan_sequential,
+    ConcurrencyMethod, ParallelPlan, RangeLines, ScanProperties, Scanner, WorkerOut, finalize,
+    plan_parallel, scan_mmap_range, scan_sequential,
 };
 use crate::utils::stdout_util::create_stdout_buf_write;
 
@@ -45,23 +45,23 @@ impl RayonScanner {
             // `stable` needs; dedup and the final write happen in `finalize`.
             let writer =
                 (!scan_properties.get).then(|| Arc::new(Mutex::new(create_stdout_buf_write())));
-            let collected: Vec<Vec<String>> = ranges
+            let collected: Vec<RangeLines> = ranges
                 .par_iter()
                 .enumerate()
                 .map(|(_, &range)| {
-                    let mut out = WorkerOut::collect();
+                    let mut out = WorkerOut::collect(scan_properties.dedup);
                     scan_mmap_range(data, scan_properties, range, &mut out)?;
-                    Ok(out.into_results())
+                    Ok(out.into_lines())
                 })
                 .collect::<Result<_, io::Error>>()?;
-            let results = collected.into_iter().flatten().collect();
-            finalize(scan_properties, results, writer.as_deref())
+            let lines = collected.into_iter().flatten().collect();
+            finalize(scan_properties, lines, writer.as_deref())
         } else {
             let writer = Arc::new(Mutex::new(create_stdout_buf_write()));
             ranges
                 .par_iter()
                 .try_for_each(|&range| {
-                    let mut out = WorkerOut::stream(Arc::clone(&writer));
+                    let mut out = WorkerOut::stream(Arc::clone(&writer), false);
                     scan_mmap_range(data, scan_properties, range, &mut out)?;
                     out.finish()
                 })
