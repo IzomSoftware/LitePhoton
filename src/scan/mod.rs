@@ -3,6 +3,7 @@ pub mod rayon_scanner;
 pub mod stdthread_scanner;
 
 use std::collections::HashSet;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{self, BufWriter, Read, Stdout, Write};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -22,9 +23,10 @@ use crate::utils::stdout_util::create_stdout_buf_write;
 pub const MIN_PARALLEL_SIZE: u64 = 1024 * 1024;
 /// Target size of one work unit for the `split` method.
 pub const SPLIT_TARGET: usize = 1024 * 1024;
-/// Streamed matches are written to stdout in batches of at least this size to
-/// keep the output lock out of the per-line path.
-const WRITE_BATCH: usize = 64 * 1024;
+/// Streamed matches are written to stdout in 256 KiB batches sized to stay
+/// resident in core-private L2 cache, keeping the output lock and the kernel
+/// write path out of the per-line cost.
+const WRITE_BATCH: usize = 262_144;
 /// Upper bound for one buffered line in the streaming scanners; a file or
 /// stream without newlines cannot make memory usage grow past this.
 pub const MAX_LINE_CAPACITY: usize = 16 * 1024 * 1024;
@@ -72,51 +74,84 @@ impl FromStr for ConcurrencyMethod {
 
 /// Worker-local output sink. Stream mode batches decorated lines into a
 /// private buffer and only touches the shared writer once per batch; collect
-/// mode accumulates results for the caller without any shared lock.
+/// mode accumulates results for the caller without any shared lock. With
+/// deduplication enabled, each decorated line is hashed on its raw bytes and
+/// dropped before any heap allocation once its hash has been seen.
 pub(crate) enum WorkerOut {
     Collect {
-        results: Vec<String>,
+        lines: Vec<Vec<u8>>,
         scratch: Vec<u8>,
+        seen: Option<SeenSet>,
     },
     Stream {
         writer: Arc<Mutex<BufWriter<Stdout>>>,
         batch: Vec<u8>,
+        scratch: Vec<u8>,
+        seen: Option<SeenSet>,
     },
 }
 
 impl WorkerOut {
-    pub(crate) fn collect() -> Self {
+    pub(crate) fn collect(dedup: bool) -> Self {
         WorkerOut::Collect {
-            results: Vec::new(),
+            lines: Vec::new(),
             scratch: Vec::new(),
+            seen: dedup.then(SeenSet::default),
         }
     }
 
-    pub(crate) fn stream(writer: Arc<Mutex<BufWriter<Stdout>>>) -> Self {
+    pub(crate) fn stream(writer: Arc<Mutex<BufWriter<Stdout>>>, dedup: bool) -> Self {
         WorkerOut::Stream {
             writer,
             batch: Vec::with_capacity(WRITE_BATCH),
+            scratch: Vec::new(),
+            seen: dedup.then(SeenSet::default),
         }
     }
 
     fn push(&mut self, prefix: &[u8], line: &[u8], suffix: &[u8]) -> io::Result<()> {
         match self {
-            WorkerOut::Collect { results, scratch } => {
+            WorkerOut::Collect {
+                lines,
+                scratch,
+                seen,
+            } => {
                 scratch.clear();
                 scratch.extend_from_slice(prefix);
                 scratch.extend_from_slice(line);
                 scratch.extend_from_slice(suffix);
-                results.push(String::from_utf8_lossy(scratch).into_owned());
+                if seen
+                    .as_mut()
+                    .is_some_and(|seen| !seen.insert(gxhash::gxhash64(scratch, 0)))
+                {
+                    return Ok(());
+                }
+                lines.push(scratch.clone());
                 Ok(())
             }
-            WorkerOut::Stream { writer, batch } => {
-                batch.extend_from_slice(prefix);
-                batch.extend_from_slice(line);
-                batch.extend_from_slice(suffix);
-                batch.push(b'\n');
-                if batch.len() >= WRITE_BATCH {
-                    flush_batch(batch, writer)?;
-                }
+            WorkerOut::Stream {
+                writer,
+                batch,
+                scratch,
+                seen,
+            } => {
+                let decorated = match seen {
+                    Some(seen) => {
+                        scratch.clear();
+                        scratch.extend_from_slice(prefix);
+                        scratch.extend_from_slice(line);
+                        scratch.extend_from_slice(suffix);
+                        if !seen.insert(gxhash::gxhash64(scratch, 0)) {
+                            return Ok(());
+                        }
+                        scratch
+                    }
+                    None => {
+                        append_line(batch, writer, &[prefix, line, suffix])?;
+                        return Ok(());
+                    }
+                };
+                append_line(batch, writer, &[decorated])?;
                 Ok(())
             }
         }
@@ -125,7 +160,7 @@ impl WorkerOut {
     /// Writes out any pending batch and flushes the underlying writer so
     /// callers never lose buffered output on success.
     fn finish(&mut self) -> io::Result<()> {
-        if let WorkerOut::Stream { writer, batch } = self {
+        if let WorkerOut::Stream { writer, batch, .. } = self {
             flush_batch(batch, writer)?;
             writer
                 .lock()
@@ -135,12 +170,28 @@ impl WorkerOut {
         Ok(())
     }
 
-    fn into_results(self) -> Vec<String> {
+    fn into_lines(self) -> Vec<Vec<u8>> {
         match self {
-            WorkerOut::Collect { results, .. } => results,
+            WorkerOut::Collect { lines, .. } => lines,
             WorkerOut::Stream { .. } => Vec::new(),
         }
     }
+}
+
+fn append_line(
+    batch: &mut Vec<u8>,
+    writer: &Mutex<BufWriter<Stdout>>,
+    pieces: &[&[u8]],
+) -> io::Result<()> {
+    let total = pieces.iter().map(|piece| piece.len()).sum::<usize>() + 1;
+    if batch.len() + total > WRITE_BATCH {
+        flush_batch(batch, writer)?;
+    }
+    for piece in pieces {
+        batch.extend_from_slice(piece);
+    }
+    batch.push(b'\n');
+    Ok(())
 }
 
 fn flush_batch(batch: &mut Vec<u8>, writer: &Mutex<BufWriter<Stdout>>) -> io::Result<()> {
@@ -245,14 +296,10 @@ pub(crate) fn scan_sequential(
     scan_properties: &ScanProperties,
 ) -> Result<Option<Vec<String>>, ScanError> {
     let (mut out, writer) = if scan_properties.get {
-        (WorkerOut::collect(), None)
+        (WorkerOut::collect(scan_properties.dedup), None)
     } else {
         let writer = Arc::new(Mutex::new(create_stdout_buf_write()));
-        let out = if scan_properties.dedup {
-            WorkerOut::collect()
-        } else {
-            WorkerOut::stream(Arc::clone(&writer))
-        };
+        let out = WorkerOut::stream(Arc::clone(&writer), scan_properties.dedup);
         (out, Some(writer))
     };
 
@@ -294,8 +341,8 @@ pub(crate) fn scan_sequential(
     }
 
     out.finish()?;
-    let results = out.into_results();
-    finalize(scan_properties, results, writer.as_deref())
+    let lines = out.into_lines();
+    finalize(scan_properties, lines, writer.as_deref())
 }
 
 /// Decides how a parallel scanner should process its input: buffered reading
@@ -404,31 +451,42 @@ pub(crate) fn scan_mmap_range(
     Ok(())
 }
 
-/// Deduplicates `lines`. With `stable`, first occurrences keep their input
-/// order; otherwise the order is unspecified.
-pub(crate) fn dedup_lines(lines: Vec<String>, stable: bool) -> Vec<String> {
-    if stable {
-        let mut seen = HashSet::with_capacity(lines.len());
-        let mut kept = Vec::with_capacity(lines.len());
-        for line in lines {
-            if seen.insert(line.clone()) {
-                kept.push(line);
-            }
-        }
-        kept
-    } else {
-        lines
-            .into_iter()
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect()
+/// Identity hasher for u64 keys already produced by `gxhash::gxhash64`, so
+/// the set does not re-hash the hash.
+#[derive(Default)]
+pub(crate) struct IdentityHasher(u64);
+
+impl Hasher for IdentityHasher {
+    fn write(&mut self, _bytes: &[u8]) {}
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
+    fn finish(&self) -> u64 {
+        self.0
     }
 }
 
-fn write_results(writer: &Mutex<BufWriter<Stdout>>, lines: &[String]) -> io::Result<()> {
+type SeenSet = HashSet<u64, BuildHasherDefault<IdentityHasher>>;
+
+/// Decorated line bytes emitted by one worker range before the final
+/// string conversion.
+pub(crate) type RangeLines = Vec<Vec<u8>>;
+
+/// Cross-worker dedup over already-collected lines: the per-worker sets at
+/// emission catch intra-worker duplicates, this pass removes the remaining
+/// cross-worker duplicates keeping the first occurrence in input order.
+fn filter_seen(lines: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let mut seen = SeenSet::with_capacity_and_hasher(lines.len(), BuildHasherDefault::default());
+    lines
+        .into_iter()
+        .filter(|line| seen.insert(gxhash::gxhash64(line, 0)))
+        .collect()
+}
+
+fn write_lines(writer: &Mutex<BufWriter<Stdout>>, lines: &[Vec<u8>]) -> io::Result<()> {
     let mut writer = writer.lock().unwrap_or_else(PoisonError::into_inner);
     for line in lines {
-        writer.write_all(line.as_bytes())?;
+        writer.write_all(line)?;
         writer.write_all(b"\n")?;
     }
     writer.flush()?;
@@ -439,25 +497,30 @@ fn write_results(writer: &Mutex<BufWriter<Stdout>>, lines: &[String]) -> io::Res
 /// results to the caller or writes them to stdout.
 pub(crate) fn finalize(
     scan_properties: &ScanProperties,
-    results: Vec<String>,
+    lines: Vec<Vec<u8>>,
     writer: Option<&Mutex<BufWriter<Stdout>>>,
 ) -> Result<Option<Vec<String>>, ScanError> {
-    let results = if scan_properties.dedup {
-        dedup_lines(results, scan_properties.stable)
+    let lines = if scan_properties.dedup {
+        filter_seen(lines)
     } else {
-        results
+        lines
     };
     if scan_properties.get {
-        return Ok(Some(results));
+        return Ok(Some(
+            lines
+                .into_iter()
+                .map(|line| String::from_utf8_lossy(&line).into_owned())
+                .collect(),
+        ));
     }
-    if !results.is_empty() {
+    if !lines.is_empty() {
         let writer = writer.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::Unsupported,
                 "collected results need an output writer when get is false",
             )
         })?;
-        write_results(writer, &results)?;
+        write_lines(writer, &lines)?;
     }
     Ok(None)
 }
